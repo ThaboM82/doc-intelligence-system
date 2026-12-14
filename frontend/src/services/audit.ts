@@ -1,14 +1,17 @@
 /**
  * Enterprise audit service — production-ready client.
- * Path: frontend/src/services/audit.ts
+ * Path: frontend/src/components/services/audit.ts
+ * Re-export: frontend/src/services/audit.ts
  *
  * Features:
  * - Typed audit log search, detail, export, and summary APIs
+ * - Client-side recordEvent for sensitive UI actions (quarantine, etc.)
  * - Filters: actor, action, resource, severity, date range, free-text
  * - Pagination (page/cursor), AbortSignal, soft cache for summaries
  * - Retry + jitter, in-flight GET coalescing via shared api layer
- * - Browser export download helper
+ * - Browser export download helper with polling
  * - Real-time WebSocket stream with auto-reconnect + heartbeat
+ * - Normalize helpers for mixed backend shapes
  * - ApiError-friendly messages for UI toasts
  */
 import {
@@ -47,6 +50,12 @@ export type AuditAction =
   | "export"
   | "settings.update"
   | "api.access"
+  | "quarantine.release"
+  | "quarantine.delete"
+  | "quarantine.purge"
+  | "quarantine.hold"
+  | "security.scan"
+  | "security.policy_update"
   | string;
 
 export interface AuditActor {
@@ -121,18 +130,32 @@ export interface AuditExportRequest extends AuditQuery {
   format?: AuditExportFormat;
 }
 
+export type AuditExportStatus = "ready" | "processing" | "failed" | "expired";
+
 export interface AuditExportResult {
   download_url?: string;
   job_id?: string;
-  status: "ready" | "processing" | "failed";
+  status: AuditExportStatus;
   expires_at?: string;
   filename?: string;
+  byte_size?: number;
+  row_count?: number;
+  error?: string;
 }
 
 export type AuditRequestOptions = Pick<
   ApiRequestOptions,
   "signal" | "timeoutMs" | "noRetry" | "skipAuth"
 >;
+
+export interface RecordAuditEventInput {
+  action: AuditAction;
+  severity?: AuditSeverity;
+  resource?: AuditResource;
+  message?: string;
+  metadata?: Record<string, unknown>;
+  success?: boolean;
+}
 
 // ---------------------------------------------------------------------------
 // WebSocket types
@@ -157,37 +180,47 @@ export type AuditStreamHandlers = {
   onEvent?: (event: AuditEvent) => void;
   onStatus?: (status: AuditSocketStatus) => void;
   onError?: (err: Error) => void;
-  /** Server heartbeat / ping payload */
   onPing?: () => void;
 };
 
 export type AuditStreamOptions = AuditStreamFilter &
   AuditStreamHandlers & {
-    /** Override WS path (default /api/v1/audit/ws). */
     path?: string;
-    /** Max reconnect attempts (default Infinity). */
     maxRetries?: number;
-    /** Base reconnect delay ms (default 1000). */
     reconnectBaseMs?: number;
-    /** Max reconnect delay ms (default 30000). */
     reconnectMaxMs?: number;
-    /** Client ping interval ms; 0 disables (default 25000). */
     heartbeatMs?: number;
   };
 
 export type AuditStreamSubscription = {
-  /** Current connection status. */
   getStatus: () => AuditSocketStatus;
-  /** Update server-side filters without full reconnect when possible. */
   updateFilters: (filters: AuditStreamFilter) => void;
-  /** Force reconnect. */
   reconnect: () => void;
-  /** Close and stop auto-reconnect. */
   close: () => void;
 };
 
 // ---------------------------------------------------------------------------
-// Internals
+// Constants
+// ---------------------------------------------------------------------------
+
+export const AUDIT_DEFAULT_PAGE_SIZE = 50;
+export const AUDIT_SUMMARY_TTL_MS = 20_000;
+export const AUDIT_EXPORT_POLL_MS = 1_500;
+export const AUDIT_EXPORT_TIMEOUT_MS = 60_000;
+export const AUDIT_WS_HEARTBEAT_MS = 25_000;
+export const AUDIT_WS_RECONNECT_BASE_MS = 1_000;
+export const AUDIT_WS_RECONNECT_MAX_MS = 30_000;
+
+const SEVERITY_RANK: Record<string, number> = {
+  critical: 5,
+  high: 4,
+  medium: 3,
+  low: 2,
+  info: 1,
+};
+
+// ---------------------------------------------------------------------------
+// Internals — query / cache / time
 // ---------------------------------------------------------------------------
 
 function toParams(query?: AuditQuery): QueryParams {
@@ -239,7 +272,6 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 type CacheEntry = { expires: number; data: unknown };
 const summaryCache = new Map<string, CacheEntry>();
-const SUMMARY_TTL_MS = 20_000;
 
 function cacheGet<T>(key: string): T | undefined {
   const hit = summaryCache.get(key);
@@ -251,7 +283,11 @@ function cacheGet<T>(key: string): T | undefined {
   return hit.data as T;
 }
 
-function cacheSet(key: string, data: unknown, ttl = SUMMARY_TTL_MS): void {
+function cacheSet(
+  key: string,
+  data: unknown,
+  ttl = AUDIT_SUMMARY_TTL_MS
+): void {
   summaryCache.set(key, { data, expires: Date.now() + ttl });
 }
 
@@ -260,6 +296,165 @@ export function clearAuditCache(): void {
 }
 
 export { getApiErrorMessage, ApiError };
+
+// ---------------------------------------------------------------------------
+// Normalize helpers
+// ---------------------------------------------------------------------------
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return null;
+}
+
+function asString(value: unknown): string | undefined {
+  if (value == null) return undefined;
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  return undefined;
+}
+
+function normalizeSeverity(value: unknown): AuditSeverity {
+  const s = String(value ?? "info").toLowerCase();
+  if (
+    s === "critical" ||
+    s === "high" ||
+    s === "medium" ||
+    s === "low" ||
+    s === "info"
+  ) {
+    return s;
+  }
+  if (s === "warn" || s === "warning") return "medium";
+  if (s === "error" || s === "err") return "high";
+  return "info";
+}
+
+export function severityRank(severity: string | null | undefined): number {
+  return SEVERITY_RANK[String(severity ?? "").toLowerCase()] ?? 0;
+}
+
+export function compareSeverity(
+  a: string | null | undefined,
+  b: string | null | undefined
+): number {
+  return severityRank(a) - severityRank(b);
+}
+
+export function normalizeAuditActor(raw: unknown): AuditActor | undefined {
+  const o = asRecord(raw);
+  if (!o || o.id == null) return undefined;
+  return {
+    id: o.id as string | number,
+    username: asString(o.username),
+    email: asString(o.email),
+    display_name: asString(o.display_name ?? o.displayName ?? o.name),
+    roles: Array.isArray(o.roles)
+      ? o.roles.map((r) => String(r))
+      : undefined,
+  };
+}
+
+export function normalizeAuditResource(
+  raw: unknown
+): AuditResource | undefined {
+  const o = asRecord(raw);
+  if (!o) return undefined;
+  const id = asString(o.id ?? o.resource_id);
+  const type = asString(o.type ?? o.resource_type);
+  if (!id || !type) return undefined;
+  return {
+    type,
+    id,
+    name: asString(o.name ?? o.label ?? o.title),
+  };
+}
+
+/**
+ * Coerce mixed backend payloads into a stable AuditEvent.
+ */
+export function normalizeAuditEvent(raw: unknown): AuditEvent | null {
+  const o = asRecord(raw);
+  if (!o) return null;
+
+  const id = asString(o.id ?? o.event_id ?? o.uuid);
+  const ts = asString(o.ts ?? o.timestamp ?? o.created_at ?? o.time);
+  const action = asString(o.action ?? o.event_type ?? o.type);
+  if (!id || !ts || !action) return null;
+
+  return {
+    id,
+    ts,
+    action,
+    severity: normalizeSeverity(o.severity ?? o.level),
+    actor: normalizeAuditActor(o.actor ?? o.user),
+    resource: normalizeAuditResource(o.resource),
+    ip: asString(o.ip ?? o.ip_address ?? o.client_ip),
+    user_agent: asString(o.user_agent ?? o.userAgent ?? o.ua),
+    request_id: asString(o.request_id ?? o.requestId ?? o.correlation_id),
+    session_id: asString(o.session_id ?? o.sessionId),
+    message: asString(o.message ?? o.detail ?? o.description),
+    metadata: asRecord(o.metadata ?? o.meta ?? o.context) ?? undefined,
+    success:
+      typeof o.success === "boolean"
+        ? o.success
+        : o.ok === true
+          ? true
+          : o.ok === false
+            ? false
+            : undefined,
+  };
+}
+
+export function normalizeAuditListResponse(raw: unknown): AuditListResponse {
+  const o = asRecord(raw);
+  if (!o) return { items: [] };
+
+  const list =
+    (Array.isArray(o.items) && o.items) ||
+    (Array.isArray(o.events) && o.events) ||
+    (Array.isArray(o.results) && o.results) ||
+    (Array.isArray(o.data) && o.data) ||
+    (Array.isArray(raw) ? (raw as unknown[]) : []);
+
+  const items = list
+    .map((item) => normalizeAuditEvent(item))
+    .filter((e): e is AuditEvent => e != null);
+
+  return {
+    items,
+    total:
+      typeof o.total === "number"
+        ? o.total
+        : typeof o.count === "number"
+          ? o.count
+          : items.length,
+    page: typeof o.page === "number" ? o.page : undefined,
+    page_size:
+      typeof o.page_size === "number"
+        ? o.page_size
+        : typeof o.limit === "number"
+          ? o.limit
+          : undefined,
+    next_cursor: asString(o.next_cursor ?? o.nextCursor ?? o.cursor),
+    has_more:
+      typeof o.has_more === "boolean"
+        ? o.has_more
+        : typeof o.hasMore === "boolean"
+          ? o.hasMore
+          : undefined,
+  };
+}
+
+export function isTerminalExportStatus(
+  status: string | null | undefined
+): boolean {
+  const s = String(status ?? "").toLowerCase();
+  return s === "ready" || s === "failed" || s === "expired";
+}
 
 // ---------------------------------------------------------------------------
 // WebSocket stream implementation
@@ -284,7 +479,6 @@ function buildWsUrl(path: string, filters?: AuditStreamFilter): string {
     path.startsWith("/") ? path : `/${path}`,
     base.endsWith("/") ? base : base + "/"
   );
-  // Prefer token in query for WS (headers not always available)
   const token = apiClient.getAccessToken();
   if (token) url.searchParams.set("access_token", token);
   if (filters?.actions?.length) {
@@ -303,21 +497,21 @@ function buildWsUrl(path: string, filters?: AuditStreamFilter): string {
 }
 
 function isAuditEvent(payload: unknown): payload is AuditEvent {
-  if (!payload || typeof payload !== "object") return false;
-  const o = payload as Record<string, unknown>;
-  return typeof o.id === "string" && typeof o.ts === "string" && "action" in o;
+  return normalizeAuditEvent(payload) != null;
 }
 
-function createAuditStream(options: AuditStreamOptions = {}): AuditStreamSubscription {
+function createAuditStream(
+  options: AuditStreamOptions = {}
+): AuditStreamSubscription {
   if (typeof WebSocket === "undefined") {
     throw new ApiError("WebSocket is not available in this environment.");
   }
 
   const path = options.path ?? "/api/v1/audit/ws";
   const maxRetries = options.maxRetries ?? Number.POSITIVE_INFINITY;
-  const reconnectBaseMs = options.reconnectBaseMs ?? 1_000;
-  const reconnectMaxMs = options.reconnectMaxMs ?? 30_000;
-  const heartbeatMs = options.heartbeatMs ?? 25_000;
+  const reconnectBaseMs = options.reconnectBaseMs ?? AUDIT_WS_RECONNECT_BASE_MS;
+  const reconnectMaxMs = options.reconnectMaxMs ?? AUDIT_WS_RECONNECT_MAX_MS;
+  const heartbeatMs = options.heartbeatMs ?? AUDIT_WS_HEARTBEAT_MS;
 
   let filters: AuditStreamFilter = {
     actions: options.actions,
@@ -400,8 +594,6 @@ function createAuditStream(options: AuditStreamOptions = {}): AuditStreamSubscri
     }
     if (!data || typeof data !== "object") return;
     const msg = data as Record<string, unknown>;
-
-    // Envelope forms: { type, payload } or bare AuditEvent
     const type = typeof msg.type === "string" ? msg.type : undefined;
 
     if (type === "ping" || type === "pong" || type === "heartbeat") {
@@ -426,27 +618,25 @@ function createAuditStream(options: AuditStreamOptions = {}): AuditStreamSubscri
 
     const payload =
       type === "audit.event" || type === "event"
-        ? msg.payload ?? msg.data ?? msg.event
+        ? (msg.payload ?? msg.data ?? msg.event)
         : msg;
 
-    if (isAuditEvent(payload)) {
-      // Client-side filter safety net
+    const event = normalizeAuditEvent(payload);
+    if (event) {
       if (
         filters.severities?.length &&
-        !filters.severities.includes(payload.severity)
+        !filters.severities.includes(event.severity)
       ) {
         return;
       }
       if (
         filters.actions?.length &&
-        !filters.actions.includes(payload.action)
+        !filters.actions.includes(event.action)
       ) {
         return;
       }
-      options.onEvent?.(payload);
-      // Invalidate summary cache on live activity
+      options.onEvent?.(event);
       summaryCache.clear();
-      return;
     }
   };
 
@@ -500,7 +690,6 @@ function createAuditStream(options: AuditStreamOptions = {}): AuditStreamSubscri
       retryCount = 0;
       setStatus("open");
       startHeartbeat();
-      // Subscribe message for backends that configure filters post-connect
       try {
         ws?.send(
           JSON.stringify({
@@ -537,7 +726,6 @@ function createAuditStream(options: AuditStreamOptions = {}): AuditStreamSubscri
     };
   };
 
-  // Kick off
   closedByUser = false;
   connect();
 
@@ -560,7 +748,7 @@ function createAuditStream(options: AuditStreamOptions = {}): AuditStreamSubscri
           );
           return;
         } catch {
-          /* fall through to reconnect */
+          /* fall through */
         }
       }
       retryCount = 0;
@@ -601,13 +789,14 @@ const AuditService = {
     query?: AuditQuery,
     options?: AuditRequestOptions
   ): Promise<AuditListResponse> {
-    return apiClient.get<AuditListResponse>("/api/v1/audit/events", {
+    const raw = await apiClient.get<unknown>("/api/v1/audit/events", {
       params: toParams(query),
       signal: options?.signal,
       timeoutMs: options?.timeoutMs,
       noRetry: options?.noRetry,
       skipAuth: options?.skipAuth,
     });
+    return normalizeAuditListResponse(raw);
   },
 
   /**
@@ -618,7 +807,7 @@ const AuditService = {
     id: string,
     options?: AuditRequestOptions
   ): Promise<AuditEvent> {
-    return apiClient.get<AuditEvent>(
+    const raw = await apiClient.get<unknown>(
       `/api/v1/audit/events/${encodeURIComponent(id)}`,
       {
         signal: options?.signal,
@@ -627,6 +816,44 @@ const AuditService = {
         skipAuth: options?.skipAuth,
       }
     );
+    const event = normalizeAuditEvent(raw);
+    if (!event) {
+      throw new ApiError("Invalid audit event payload.", {
+        code: "invalid_audit_event",
+      });
+    }
+    return event;
+  },
+
+  /**
+   * Best-effort client-side audit trail for sensitive UI actions.
+   * POST /api/v1/audit/events — failures swallowed (never block UX).
+   */
+  async recordEvent(
+    input: RecordAuditEventInput,
+    options?: AuditRequestOptions
+  ): Promise<AuditEvent | null> {
+    try {
+      const body = {
+        action: input.action,
+        severity: input.severity ?? "info",
+        resource: input.resource,
+        message: input.message,
+        metadata: input.metadata,
+        success: input.success ?? true,
+        ts: new Date().toISOString(),
+      };
+      const raw = await apiClient.post<unknown>("/api/v1/audit/events", body, {
+        signal: options?.signal,
+        timeoutMs: options?.timeoutMs ?? 8_000,
+        noRetry: options?.noRetry ?? true,
+        skipAuth: options?.skipAuth,
+      });
+      summaryCache.clear();
+      return normalizeAuditEvent(raw);
+    } catch {
+      return null;
+    }
   },
 
   /**
@@ -654,9 +881,6 @@ const AuditService = {
     return data;
   },
 
-  /**
-   * Recent high-severity or failed-auth stream for live panels.
-   */
   async getRecentAlerts(
     limit = 20,
     options?: AuditRequestOptions
@@ -672,9 +896,6 @@ const AuditService = {
     );
   },
 
-  /**
-   * Failed authentication attempts.
-   */
   async getFailedLogins(
     query?: Pick<
       AuditQuery,
@@ -692,9 +913,6 @@ const AuditService = {
     );
   },
 
-  /**
-   * Activity for a specific actor (user).
-   */
   async getActorActivity(
     actorId: string | number,
     query?: Omit<AuditQuery, "actor_id">,
@@ -703,9 +921,6 @@ const AuditService = {
     return this.list({ ...query, actor_id: actorId }, options);
   },
 
-  /**
-   * Activity for a resource (document, setting, etc.).
-   */
   async getResourceActivity(
     resourceType: string,
     resourceId: string,
@@ -718,10 +933,63 @@ const AuditService = {
     );
   },
 
-  /**
-   * Request export of filtered audit log.
-   * POST /api/v1/audit/export
-   */
+  async getQuarantineActivity(
+    documentId: string,
+    query?: Omit<AuditQuery, "resource_type" | "resource_id" | "action">,
+    options?: AuditRequestOptions
+  ): Promise<AuditListResponse> {
+    return this.list(
+      {
+        ...query,
+        resource_type: "document",
+        resource_id: documentId,
+        action: [
+          "quarantine.release",
+          "quarantine.delete",
+          "quarantine.purge",
+          "quarantine.hold",
+        ],
+        sort: "ts_desc",
+      },
+      options
+    );
+  },
+
+  async listAll(
+    query?: AuditQuery,
+    options?: AuditRequestOptions & { maxItems?: number }
+  ): Promise<AuditEvent[]> {
+    const maxItems = options?.maxItems ?? 5_000;
+    const pageSize = query?.page_size ?? AUDIT_DEFAULT_PAGE_SIZE;
+    const out: AuditEvent[] = [];
+    let page = query?.page ?? 1;
+    let cursor = query?.cursor;
+
+    while (out.length < maxItems) {
+      const res = await this.list(
+        {
+          ...query,
+          page: cursor ? undefined : page,
+          cursor,
+          page_size: pageSize,
+        },
+        options
+      );
+      out.push(...res.items);
+      if (out.length >= maxItems) break;
+      if (res.next_cursor) {
+        cursor = res.next_cursor;
+        continue;
+      }
+      if (res.has_more === false) break;
+      if (!res.items.length || res.items.length < pageSize) break;
+      page += 1;
+      if (page > 200) break;
+    }
+
+    return out.slice(0, maxItems);
+  },
+
   async export(
     request: AuditExportRequest = {},
     options?: AuditRequestOptions
@@ -739,10 +1007,6 @@ const AuditService = {
     );
   },
 
-  /**
-   * Poll export job.
-   * GET /api/v1/audit/export/:jobId
-   */
   async getExportStatus(
     jobId: string,
     options?: AuditRequestOptions
@@ -758,9 +1022,6 @@ const AuditService = {
     );
   },
 
-  /**
-   * Download export in the browser (polls processing jobs up to ~60s).
-   */
   async downloadExport(
     resultOrJob: AuditExportResult | string,
     options?: AuditRequestOptions & { filename?: string; pollMs?: number }
@@ -774,8 +1035,8 @@ const AuditService = {
         ? { job_id: resultOrJob, status: "processing" }
         : resultOrJob;
 
-    const pollMs = options?.pollMs ?? 1500;
-    const deadline = Date.now() + 60_000;
+    const pollMs = options?.pollMs ?? AUDIT_EXPORT_POLL_MS;
+    const deadline = Date.now() + AUDIT_EXPORT_TIMEOUT_MS;
 
     while (
       result.status === "processing" &&
@@ -787,7 +1048,14 @@ const AuditService = {
     }
 
     if (result.status === "failed") {
-      throw new ApiError("Audit export failed.", { code: "export_failed" });
+      throw new ApiError(result.error || "Audit export failed.", {
+        code: "export_failed",
+      });
+    }
+    if (result.status === "expired") {
+      throw new ApiError("Audit export link expired.", {
+        code: "export_expired",
+      });
     }
     if (result.status === "processing") {
       throw new ApiError("Audit export timed out.", {
@@ -801,23 +1069,16 @@ const AuditService = {
       `audit-export-${new Date().toISOString().slice(0, 10)}.csv`;
 
     if (result.download_url) {
+      const a = document.createElement("a");
+      a.href = result.download_url;
+      a.download = filename;
+      a.rel = "noopener";
       if (
         result.download_url.startsWith("http") &&
         !result.download_url.startsWith(window.location.origin)
       ) {
-        const a = document.createElement("a");
-        a.href = result.download_url;
-        a.download = filename;
-        a.rel = "noopener";
         a.target = "_blank";
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        return;
       }
-      const a = document.createElement("a");
-      a.href = result.download_url;
-      a.download = filename;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -858,9 +1119,6 @@ const AuditService = {
     throw new ApiError("Export result has no download_url or job_id.");
   },
 
-  /**
-   * Subscribe to real-time audit events over WebSocket.
-   */
   subscribe(options?: AuditStreamOptions): AuditStreamSubscription {
     return createAuditStream(options ?? {});
   },

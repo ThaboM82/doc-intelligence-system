@@ -1,13 +1,24 @@
 ﻿/**
- * App — Doc Intelligence shell (auth, tabs, health, toasts).
- * Drop into: frontend/src/App.tsx
+ * App — Doc Intelligence enterprise shell.
+ * Path: frontend/src/App.tsx
+ *
+ * - Auth gate + bearer token panel (legacy-compatible)
+ * - Primary tabs with URL sync (?tab=) and keyboard shortcuts (Alt+1…n)
+ * - Health polling (visibility-aware) + offline banner
+ * - Global ToastHost + local pushToast bridge
+ * - Theme init + ThemeToggle
+ * - Error boundary around main content
+ * - Deep-link document open (?doc=)
  */
 import React, {
+  Component,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
+  type ErrorInfo,
+  type ReactNode,
 } from "react";
 import {
   ShieldCheck,
@@ -27,25 +38,68 @@ import {
   Menu,
   Clock,
   AlertTriangle,
+  UploadCloud,
+  Settings as SettingsIcon,
+  ScrollText,
 } from "lucide-react";
-import DocumentUpload from "./components/DocumentUpload";
-import RAGChat from "./components/Chat/RAGChat";
-import AdminDashboard from "./components/AdminDashboard";
 import LoginForm from "./components/LoginForm";
-import DocumentManager from "./components/enterprise/DocumentManager";
-import apiClient from "./lib/apiClient";
+import ChatPanel from "./components/Chat/ChatPanel";
+import UploadPanel from "./components/Upload/UploadPanel";
+import DocumentsPanel from "./components/Documents/DocumentsPanel";
+import SecurityPanel from "./components/Security/SecurityPanel";
+import EnterprisePanels from "./components/enterprise/EnterprisePanels";
+import {
+  LoginPage,
+  NotFound,
+  ChatPage,
+  UploadPage,
+  DocumentsPage,
+  DashboardPage,
+  AuditPage,
+  SecurityPage,
+  SettingsPage,
+} from "./components/pages";
+import { apiClient } from "./components/services/api";
+import {
+  STORAGE_KEYS,
+  storageGet,
+  storageSet,
+  storageRemove,
+  storageJsonGet,
+  storageJsonSet,
+} from "./components/utils/storage";
+import { ThemeToggle } from "./components/Common/ThemeToggle";
+import { PageTransition } from "./components/Common/PageTransition";
+import { ToastHost } from "./components/Common/ToastHost";
+import { initTheme } from "./components/Common/theme";
+import {
+  pushSuccess,
+  pushError,
+  pushWarn,
+  pushInfo,
+} from "./components/Common/toast";
 import "./index.css";
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
-type TabId = "chat" | "upload" | "security" | "admin";
+export type TabId =
+  | "dashboard"
+  | "chat"
+  | "documents"
+  | "upload"
+  | "security"
+  | "audit"
+  | "admin"
+  | "settings";
+
+type ToastType = "success" | "error" | "warn" | "info";
 
 type Notification = {
   id: string;
   message: string;
-  type: "success" | "error" | "warn" | "info";
+  type: ToastType;
 };
 
 type HealthSnapshot = {
@@ -70,34 +124,35 @@ type UploadSuccessPayload = {
   security_scan_passed?: boolean;
 };
 
-function SecurityDashboard() {
-  return (
-    <section className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 text-slate-100">
-      <h2 className="flex items-center gap-2 text-lg font-semibold">
-        <ShieldAlert className="h-5 w-5" />
-        Security &amp; Telemetry
-      </h2>
-      <p className="mt-2 text-sm text-slate-400">
-        Security dashboard is unavailable. Restore the component in
-        <code className="ml-1">src/components</code> to enable telemetry.
-      </p>
-    </section>
-  );
-}
+type HealthState = "ok" | "warn" | "bad" | "unknown";
 
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
 
-const VALID_TABS: TabId[] = ["chat", "upload", "security", "admin"];
-const APP_VERSION = "0.2.4";
-const AUTH_TOKEN_KEY = "doc_intel_access_token";
+const VALID_TABS: TabId[] = [
+  "dashboard",
+  "chat",
+  "documents",
+  "upload",
+  "security",
+  "audit",
+  "admin",
+  "settings",
+];
+
+const APP_NAME = "Doc Intelligence & Security";
+const APP_VERSION = "0.4.0";
+const AUTH_TOKEN_KEY = STORAGE_KEYS.ACCESS_TOKEN;
 const AUTH_TOKEN_LEGACY = "auth_token";
 const AUTH_TOKEN_LEGACY_2 = "doc_intelligence_token";
 const LIBRARY_KEY = "doc_intel_library_v1";
 const HEALTH_INTERVAL_MS = 30_000;
-const TOAST_MS = 4500;
+const TOAST_MS = 4_500;
 const MAX_TOASTS = 4;
+
+/** Prefer page components when available; fall back to panels. */
+const USE_PAGE_COMPONENTS = true;
 
 const TABS: {
   id: TabId;
@@ -107,6 +162,13 @@ const TABS: {
   description: string;
 }[] = [
   {
+    id: "dashboard",
+    label: "Dashboard",
+    short: "Home",
+    icon: <LayoutDashboard className="h-4 w-4" />,
+    description: "Ops overview",
+  },
+  {
     id: "chat",
     label: "RAG Chat",
     short: "Chat",
@@ -114,25 +176,46 @@ const TABS: {
     description: "Query indexed documents",
   },
   {
-    id: "upload",
-    label: "Upload Docs",
-    short: "Upload",
+    id: "documents",
+    label: "Documents",
+    short: "Docs",
     icon: <FileText className="h-4 w-4" />,
+    description: "Library & details",
+  },
+  {
+    id: "upload",
+    label: "Upload",
+    short: "Upload",
+    icon: <UploadCloud className="h-4 w-4" />,
     description: "Ingest & manage files",
   },
   {
     id: "security",
-    label: "Security & Telemetry",
+    label: "Security",
     short: "Security",
     icon: <ShieldAlert className="h-4 w-4" />,
-    description: "Threats & metrics",
+    description: "Threats, quarantine, scans",
+  },
+  {
+    id: "audit",
+    label: "Audit",
+    short: "Audit",
+    icon: <ScrollText className="h-4 w-4" />,
+    description: "Activity & compliance log",
   },
   {
     id: "admin",
     label: "Admin",
     short: "Admin",
-    icon: <LayoutDashboard className="h-4 w-4" />,
-    description: "Ops & configuration",
+    icon: <Cpu className="h-4 w-4" />,
+    description: "Ops & enterprise panels",
+  },
+  {
+    id: "settings",
+    label: "Settings",
+    short: "Settings",
+    icon: <SettingsIcon className="h-4 w-4" />,
+    description: "Workspace preferences",
   },
 ];
 
@@ -147,13 +230,23 @@ function tabFromSearch(): TabId {
   } catch {
     /* ignore */
   }
-  return "chat";
+  return "dashboard";
 }
 
-function setTabInUrl(tab: TabId) {
+function docFromSearch(): string | null {
+  try {
+    return new URLSearchParams(window.location.search).get("doc");
+  } catch {
+    return null;
+  }
+}
+
+function setTabInUrl(tab: TabId, docId?: string | null) {
   try {
     const url = new URL(window.location.href);
     url.searchParams.set("tab", tab);
+    if (docId) url.searchParams.set("doc", docId);
+    else url.searchParams.delete("doc");
     window.history.replaceState({}, "", url.toString());
   } catch {
     /* ignore */
@@ -179,7 +272,7 @@ function formatCheckedAt(ts?: number) {
   return new Date(ts).toLocaleTimeString();
 }
 
-function StatusDot({ state }: { state: "ok" | "warn" | "bad" | "unknown" }) {
+function StatusDot({ state }: { state: HealthState }) {
   const color =
     state === "ok"
       ? "bg-emerald-500"
@@ -200,7 +293,8 @@ function StatusDot({ state }: { state: "ok" | "warn" | "bad" | "unknown" }) {
 function readStoredToken(): string {
   try {
     return (
-      localStorage.getItem(AUTH_TOKEN_KEY) ||
+      storageGet(AUTH_TOKEN_KEY, "session") ||
+      storageGet(AUTH_TOKEN_KEY, "local") ||
       localStorage.getItem(AUTH_TOKEN_LEGACY) ||
       localStorage.getItem(AUTH_TOKEN_LEGACY_2) ||
       ""
@@ -211,16 +305,24 @@ function readStoredToken(): string {
 }
 
 function applyClientToken(token: string | null) {
-  if (typeof apiClient.setAuthToken === "function") {
-    apiClient.setAuthToken(token);
-    return;
+  try {
+    if (
+      typeof (apiClient as { setAccessToken?: (t: string | null) => void })
+        .setAccessToken === "function"
+    ) {
+      (
+        apiClient as { setAccessToken: (t: string | null) => void }
+      ).setAccessToken(token);
+      return;
+    }
+  } catch {
+    /* fall through */
   }
-  const client = apiClient as {
-    defaults?: { headers?: Record<string, string> };
-  };
-  if (client.defaults?.headers) {
-    if (token) client.defaults.headers.Authorization = `Bearer ${token}`;
-    else delete client.defaults.headers.Authorization;
+  if (token) {
+    storageSet(AUTH_TOKEN_KEY, token, "session");
+  } else {
+    storageRemove(AUTH_TOKEN_KEY, "session");
+    storageRemove(AUTH_TOKEN_KEY, "local");
   }
 }
 
@@ -228,66 +330,157 @@ function newToastId() {
   return `toast-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
-function toastTone(type: Notification["type"]) {
+function toastTone(type: ToastType) {
   switch (type) {
     case "success":
-      return "border-emerald-200 bg-emerald-50 text-emerald-800";
+      return "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200";
     case "warn":
-      return "border-amber-200 bg-amber-50 text-amber-900";
+      return "border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-100";
     case "info":
-      return "border-sky-200 bg-sky-50 text-sky-900";
+      return "border-sky-200 bg-sky-50 text-sky-900 dark:border-sky-800 dark:bg-sky-950/50 dark:text-sky-100";
     default:
-      return "border-rose-200 bg-rose-50 text-rose-800";
+      return "border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-200";
   }
 }
 
+function resolveApiBase(): string {
+  const fromEnv = (import.meta.env.VITE_API_URL as string | undefined)?.replace(
+    /\/$/,
+    ""
+  );
+  if (fromEnv) return fromEnv;
+  try {
+    if (typeof apiClient.getBaseUrl === "function") {
+      return apiClient.getBaseUrl().replace(/\/$/, "");
+    }
+  } catch {
+    /* ignore */
+  }
+  return "http://localhost:8000";
+}
+
+// ---------------------------------------------------------------------------
+// Error boundary
+// ---------------------------------------------------------------------------
+
+type BoundaryProps = { children: ReactNode; onReset?: () => void };
+type BoundaryState = { error: Error | null };
+
+class AppErrorBoundary extends Component<BoundaryProps, BoundaryState> {
+  state: BoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): BoundaryState {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error("[AppErrorBoundary]", error, info.componentStack);
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="mx-auto max-w-lg px-4 py-16 text-center">
+          <AlertTriangle className="mx-auto h-10 w-10 text-rose-500" />
+          <h2 className="mt-4 text-lg font-semibold text-slate-900 dark:text-slate-100">
+            Something went wrong
+          </h2>
+          <p className="mt-2 text-sm text-slate-500">
+            {this.state.error.message || "Unexpected UI error."}
+          </p>
+          <button
+            type="button"
+            className="mt-6 rounded-lg bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-500"
+            onClick={() => {
+              this.setState({ error: null });
+              this.props.onReset?.();
+            }}
+          >
+            Try again
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 // ---------------------------------------------------------------------------
 // App
 // ---------------------------------------------------------------------------
 
 export default function App() {
   const [authToken, setAuthToken] = useState(readStoredToken);
-  const [authed, setAuthed] = useState(() =>
-    Boolean(readStoredToken() || apiClient.getAuthToken?.())
-  );
+  const [authed, setAuthed] = useState(() => Boolean(readStoredToken()));
   const [activeTab, setActiveTab] = useState<TabId>(() => tabFromSearch());
+  const [selectedDocId, setSelectedDocId] = useState<string | null>(() =>
+    docFromSearch()
+  );
   const [toasts, setToasts] = useState<Notification[]>([]);
   const [health, setHealth] = useState<HealthSnapshot>({ reachable: false });
   const [healthLoading, setHealthLoading] = useState(true);
   const [tokenDraft, setTokenDraft] = useState(readStoredToken);
   const [showAuthPanel, setShowAuthPanel] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [online, setOnline] = useState(
+    () => typeof navigator === "undefined" || navigator.onLine
+  );
+  const [pageVisible, setPageVisible] = useState(
+    () =>
+      typeof document === "undefined" ||
+      document.visibilityState !== "hidden"
+  );
 
   const toastTimers = useRef<Map<string, number>>(new Map());
   const authPanelRef = useRef<HTMLDivElement | null>(null);
   const authButtonRef = useRef<HTMLButtonElement | null>(null);
+  const healthInFlight = useRef(false);
 
-  const apiBase =
-    (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, "") ||
-    (typeof apiClient.getBaseUrl === "function"
-      ? apiClient.getBaseUrl()
-      : "http://localhost:8000");
+  const apiBase = useMemo(() => resolveApiBase(), []);
+
+  useEffect(() => {
+    try {
+      initTheme();
+    } catch {
+      /* ignore */
+    }
+  }, []);
 
   useEffect(() => {
     applyClientToken(authToken || null);
   }, [authToken]);
 
   useEffect(() => {
-    if (typeof apiClient.setUnauthorizedHandler === "function") {
-      apiClient.setUnauthorizedHandler(() => {
-        persistToken("");
-        setAuthed(false);
-        pushToast("Session expired. Please sign in again.", "warn");
-      });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const on = () => setOnline(true);
+    const off = () => setOnline(false);
+    window.addEventListener("online", on);
+    window.addEventListener("offline", off);
+    return () => {
+      window.removeEventListener("online", on);
+      window.removeEventListener("offline", off);
+    };
   }, []);
 
-  const selectTab = useCallback((tab: TabId) => {
-    setActiveTab(tab);
-    setTabInUrl(tab);
-    setMobileNavOpen(false);
+  useEffect(() => {
+    const onVis = () =>
+      setPageVisible(document.visibilityState !== "hidden");
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
   }, []);
+
+  const selectTab = useCallback((tab: TabId, docId?: string | null) => {
+    setActiveTab(tab);
+    if (docId !== undefined) setSelectedDocId(docId);
+    setTabInUrl(tab, docId === undefined ? selectedDocId : docId);
+    setMobileNavOpen(false);
+  }, [selectedDocId]);
+
+  const openDocument = useCallback(
+    (id: string) => {
+      setSelectedDocId(id);
+      selectTab("documents", id);
+    },
+    [selectTab]
+  );
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -299,15 +492,22 @@ export default function App() {
   }, []);
 
   const pushToast = useCallback(
-    (message: string, type: Notification["type"] = "success") => {
+    (message: string, type: ToastType = "success") => {
+      try {
+        if (type === "success") pushSuccess(message);
+        else if (type === "error") pushError(message);
+        else if (type === "warn") pushWarn(message);
+        else pushInfo(message);
+      } catch {
+        /* local fallback below */
+      }
+
       const id = newToastId();
       setToasts((prev) => {
         const next = [...prev, { id, message, type }];
         return next.slice(-MAX_TOASTS);
       });
-      const timer = window.setTimeout(() => {
-        dismissToast(id);
-      }, TOAST_MS);
+      const timer = window.setTimeout(() => dismissToast(id), TOAST_MS);
       toastTimers.current.set(id, timer);
     },
     [dismissToast]
@@ -319,10 +519,11 @@ export default function App() {
     setAuthed(Boolean(t));
     try {
       if (t) {
-        localStorage.setItem(AUTH_TOKEN_KEY, t);
+        storageSet(AUTH_TOKEN_KEY, t, "session");
         localStorage.setItem(AUTH_TOKEN_LEGACY, t);
       } else {
-        localStorage.removeItem(AUTH_TOKEN_KEY);
+        storageRemove(AUTH_TOKEN_KEY, "session");
+        storageRemove(AUTH_TOKEN_KEY, "local");
         localStorage.removeItem(AUTH_TOKEN_LEGACY);
         localStorage.removeItem(AUTH_TOKEN_LEGACY_2);
       }
@@ -342,22 +543,32 @@ export default function App() {
     );
   };
 
-  const signOut = () => {
+  const signOut = useCallback(() => {
     persistToken("");
     setShowAuthPanel(false);
     setMobileNavOpen(false);
     setAuthed(false);
     pushToast("Signed out.", "info");
-  };
+  }, [persistToken, pushToast]);
 
   const refreshHealth = useCallback(async () => {
+    if (healthInFlight.current) return;
+    healthInFlight.current = true;
     setHealthLoading(true);
     try {
-      const data = (await apiClient.getHealth()) as Record<string, unknown>;
+      const data = (await apiClient.health()) as Record<string, unknown>;
       setHealth({
         status: String(data.status ?? "unknown"),
-        qdrant_ok: Boolean(data.qdrant_ok),
-        collection_ready: Boolean(data.collection_ready),
+        qdrant_ok: Boolean(
+          data.qdrant_ok ??
+            (data.vector_store as { ok?: boolean } | undefined)?.ok ??
+            data.qdrant
+        ),
+        collection_ready: Boolean(
+          data.collection_ready ??
+            (data.vector_store as { collection_ready?: boolean } | undefined)
+              ?.collection_ready
+        ),
         uptime_seconds:
           typeof data.uptime_seconds === "number"
             ? data.uptime_seconds
@@ -389,30 +600,37 @@ export default function App() {
         error: msg,
       });
     } finally {
+      healthInFlight.current = false;
       setHealthLoading(false);
     }
   }, []);
-    useEffect(() => {
-    if (!authed) return;
+
+  useEffect(() => {
+    if (!authed || !pageVisible || !online) return;
     void refreshHealth();
     const id = window.setInterval(
       () => void refreshHealth(),
       HEALTH_INTERVAL_MS
     );
+    return () => window.clearInterval(id);
+  }, [authed, pageVisible, online, refreshHealth]);
+
+  useEffect(() => {
     return () => {
-      window.clearInterval(id);
       toastTimers.current.forEach((t) => window.clearTimeout(t));
       toastTimers.current.clear();
     };
-  }, [authed, refreshHealth]);
+  }, []);
 
   useEffect(() => {
-    const onPop = () => setActiveTab(tabFromSearch());
+    const onPop = () => {
+      setActiveTab(tabFromSearch());
+      setSelectedDocId(docFromSearch());
+    };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
 
-  // Escape closes panels; Alt+1..4 switches tabs
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -420,16 +638,10 @@ export default function App() {
         setMobileNavOpen(false);
       }
       if (e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
-        const map: Record<string, TabId> = {
-          "1": "chat",
-          "2": "upload",
-          "3": "security",
-          "4": "admin",
-        };
-        const tab = map[e.key];
-        if (tab) {
+        const idx = Number(e.key);
+        if (idx >= 1 && idx <= TABS.length) {
           e.preventDefault();
-          selectTab(tab);
+          selectTab(TABS[idx - 1].id);
         }
       }
     };
@@ -437,7 +649,6 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [selectTab]);
 
-  // Click outside auth panel
   useEffect(() => {
     if (!showAuthPanel) return;
     const onPointer = (e: MouseEvent) => {
@@ -458,10 +669,10 @@ export default function App() {
     (data?: UploadSuccessPayload) => {
       try {
         if (data?.document_id && data?.filename) {
-          const prev = JSON.parse(
-            localStorage.getItem(LIBRARY_KEY) || "[]"
-          ) as unknown[];
-          const list = Array.isArray(prev) ? prev : [];
+          const list = storageJsonGet<Array<Record<string, unknown>>>(
+            LIBRARY_KEY,
+            []
+          );
           const next = [
             {
               document_id: data.document_id,
@@ -472,12 +683,9 @@ export default function App() {
               message: data.message,
               uploaded_at: Date.now(),
             },
-            ...list.filter(
-              (d) =>
-                (d as { document_id?: string }).document_id !== data.document_id
-            ),
+            ...list.filter((d) => d.document_id !== data.document_id),
           ].slice(0, 50);
-          localStorage.setItem(LIBRARY_KEY, JSON.stringify(next));
+          storageJsonSet(LIBRARY_KEY, next);
           window.dispatchEvent(new Event("doc-library-updated"));
         }
       } catch {
@@ -492,17 +700,15 @@ export default function App() {
           data?.message || `Document quarantined by security scan${name}.`,
           "warn"
         );
-      } else if (st === "failed") {
+      } else if (st === "failed" || st === "rejected") {
         pushToast(data?.message || `Ingest failed${name}.`, "error");
-      } else if (!data?.document_id && st === "failed") {
-        pushToast(data?.message || "Upload failed.", "error");
       } else {
         const chunks =
           data?.chunks_upserted != null
             ? ` · ${data.chunks_upserted} chunks`
             : "";
         pushToast(
-          data?.message || `Document indexed into Qdrant${name}${chunks}.`,
+          data?.message || `Document indexed${name}${chunks}.`,
           "success"
         );
       }
@@ -517,51 +723,152 @@ export default function App() {
   );
 
   if (!authed) {
+    const LoginComponent = LoginPage ?? LoginForm;
     return (
-      <LoginForm
-        onLoginSuccess={(token?: string) => {
-          const t = token || readStoredToken() || "session";
-          persistToken(t);
-          setAuthed(true);
-          pushToast("Signed in.", "success");
-        }}
-      />
+      <>
+        <ToastHost />
+        <LoginComponent
+          onLoginSuccess={(token?: string) => {
+            const t = token || readStoredToken() || "session";
+            persistToken(t);
+            setAuthed(true);
+            pushToast("Signed in.", "success");
+          }}
+        />
+      </>
     );
   }
 
-  const qdrantState: "ok" | "warn" | "bad" | "unknown" = !health.reachable
+  const qdrantState: HealthState = !health.reachable
     ? "bad"
     : health.qdrant_ok
       ? "ok"
       : "warn";
-  const collectionState: "ok" | "warn" | "bad" | "unknown" = !health.reachable
+  const collectionState: HealthState = !health.reachable
     ? "bad"
     : health.collection_ready
       ? "ok"
       : "warn";
-  const apiState: "ok" | "warn" | "bad" | "unknown" = health.reachable
-    ? health.status === "ok"
+  const apiState: HealthState = health.reachable
+    ? health.status === "ok" || health.status === "healthy"
       ? "ok"
       : "warn"
     : "bad";
 
-  const shellDark = activeTab === "security" || activeTab === "admin";
+  const shellDark =
+    activeTab === "security" ||
+    activeTab === "admin" ||
+    activeTab === "audit" ||
+    activeTab === "dashboard";
   const shellBg = shellDark
     ? "bg-slate-950 text-slate-100"
-    : "bg-slate-50 text-slate-900";
+    : "bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100";
   const headerBg = shellDark
     ? "bg-slate-900/90 border-slate-800 backdrop-blur"
-    : "bg-white border-slate-200 shadow-sm";
-  const muted = shellDark ? "text-slate-400" : "text-slate-500";
+    : "bg-white/90 border-slate-200 shadow-sm backdrop-blur dark:bg-slate-900/90 dark:border-slate-800";
+  const muted = shellDark
+    ? "text-slate-400"
+    : "text-slate-500 dark:text-slate-400";
   const card = shellDark
     ? "bg-slate-900/80 border-slate-800"
-    : "bg-white border-slate-200";
+    : "bg-white border-slate-200 dark:bg-slate-900/80 dark:border-slate-800";
 
-  return (
+  const renderMain = () => {
+    if (USE_PAGE_COMPONENTS) {
+      switch (activeTab) {
+        case "dashboard":
+          return (
+            <DashboardPage
+              section="overview"
+              onNavigate={(section) => {
+                if (section === "chat") selectTab("chat");
+                else if (section === "documents") selectTab("documents");
+                else if (section === "security") selectTab("security");
+                else if (section === "upload") selectTab("upload");
+              }}
+            />
+          );
+        case "chat":
+          return <ChatPage onOpenDocument={openDocument} />;
+        case "documents":
+          return (
+            <DocumentsPage
+              selectedDocumentId={selectedDocId}
+              onOpenDocument={openDocument}
+            />
+          );
+        case "upload":
+          return (
+            <UploadPage
+              onUploaded={() => {
+                onUploadSuccess({
+                  status: "indexed",
+                  message: "Upload batch finished.",
+                });
+              }}
+            />
+          );
+        case "security":
+          return <SecurityPage onOpenDocument={openDocument} />;
+        case "audit":
+          return <AuditPage window="7d" />;
+        case "settings":
+          return <SettingsPage />;
+        case "admin":
+          return (
+            <div className="space-y-4">
+              {!authToken ? (
+                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+                  Admin APIs need a JWT. Open the key icon and paste a token from{" "}
+                  <code className="text-xs">POST /api/v1/auth/login</code>.
+                </div>
+              ) : null}
+              <DocumentsPanel />
+              <div className="rounded-2xl border border-slate-800 bg-slate-900/40 p-2">
+                <EnterprisePanels defaultTab="documents" />
+              </div>
+            </div>
+          );
+        default:
+          return (
+            <NotFound
+              onGoHome={() => selectTab("dashboard")}
+              showThemeToggle={false}
+            />
+          );
+      }
+    }
+
+    switch (activeTab) {
+      case "chat":
+        return <ChatPanel onOpenDocument={openDocument} />;
+      case "upload":
+        return (
+          <>
+            <UploadPanel
+              onUploaded={() => {
+                onUploadSuccess({
+                  status: "indexed",
+                  message: "Upload batch finished.",
+                });
+                selectTab("documents");
+              }}
+            />
+            <DocumentsPanel />
+          </>
+        );
+      case "security":
+        return <SecurityPanel />;
+      default:
+        return <DocumentsPanel />;
+    }
+  };
+    return (
     <div
       className={`flex min-h-screen flex-col font-sans transition-colors ${shellBg}`}
     >
-      {/* Header */}
+      <ToastHost />
+
       <header className={`sticky top-0 z-50 border-b ${headerBg}`}>
         <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-3 px-4 sm:px-6">
           <div className="flex min-w-0 items-center gap-3">
@@ -570,7 +877,7 @@ export default function App() {
               className={`rounded-xl border p-2 lg:hidden ${
                 shellDark
                   ? "border-slate-700 text-slate-300"
-                  : "border-slate-200 text-slate-600"
+                  : "border-slate-200 text-slate-600 dark:border-slate-700"
               }`}
               onClick={() => setMobileNavOpen((v) => !v)}
               aria-label="Toggle navigation"
@@ -586,17 +893,17 @@ export default function App() {
               <div className="flex items-center gap-2">
                 <h1
                   className={`truncate text-base font-bold tracking-tight sm:text-lg ${
-                    shellDark ? "text-white" : "text-slate-900"
+                    shellDark ? "text-white" : "text-slate-900 dark:text-white"
                   }`}
                 >
-                  Doc Intelligence &amp; Security
+                  {APP_NAME}
                 </h1>
-                <span className="hidden rounded-full border border-blue-200 bg-blue-50 px-2 py-0.5 text-[10px] font-semibold text-blue-600 sm:inline-block">
+                <span className="hidden rounded-full border border-blue-200 bg-blue-50 px-2 py-0.5 text-[10px] font-semibold text-blue-600 dark:border-blue-800 dark:bg-blue-950 dark:text-blue-300 sm:inline-block">
                   v{APP_VERSION}
                 </span>
               </div>
               <p className={`truncate text-xs ${muted}`}>
-                RAG · Ingest · Threat detection · Admin
+                RAG · Ingest · Threat detection · Audit
                 {activeTabMeta ? ` · ${activeTabMeta.label}` : ""}
               </p>
             </div>
@@ -604,10 +911,10 @@ export default function App() {
 
           <div className="flex items-center gap-2">
             <nav
-              className={`hidden max-w-none items-center gap-1 overflow-x-auto rounded-xl border p-1 sm:flex ${
+              className={`hidden max-w-none items-center gap-0.5 overflow-x-auto rounded-xl border p-1 md:flex ${
                 shellDark
                   ? "border-slate-700 bg-slate-800/80"
-                  : "border-slate-200/60 bg-slate-100"
+                  : "border-slate-200/60 bg-slate-100 dark:border-slate-700 dark:bg-slate-800/80"
               }`}
               role="tablist"
               aria-label="Primary"
@@ -620,22 +927,24 @@ export default function App() {
                   aria-selected={activeTab === tab.id}
                   title={`${tab.label} (Alt+${idx + 1})`}
                   onClick={() => selectTab(tab.id)}
-                  className={`flex items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-2 text-sm font-medium transition-all sm:px-3 ${
+                  className={`flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-2 text-xs font-medium transition-all lg:px-2.5 lg:text-sm ${
                     activeTab === tab.id
                       ? shellDark
                         ? "bg-slate-700 text-blue-300 shadow-sm"
-                        : "bg-white text-blue-600 shadow-sm"
+                        : "bg-white text-blue-600 shadow-sm dark:bg-slate-700 dark:text-blue-300"
                       : shellDark
                         ? "text-slate-400 hover:text-white"
-                        : "text-slate-600 hover:text-slate-900"
+                        : "text-slate-600 hover:text-slate-900 dark:text-slate-400"
                   }`}
                 >
                   {tab.icon}
-                  <span className="hidden md:inline">{tab.label}</span>
-                  <span className="md:hidden">{tab.short}</span>
+                  <span className="hidden xl:inline">{tab.label}</span>
+                  <span className="xl:hidden">{tab.short}</span>
                 </button>
               ))}
             </nav>
+
+            <ThemeToggle compact />
 
             <button
               ref={authButtonRef}
@@ -644,7 +953,7 @@ export default function App() {
               className={`rounded-xl border p-2 text-sm ${
                 shellDark
                   ? "border-slate-700 text-slate-300 hover:bg-slate-800"
-                  : "border-slate-200 text-slate-600 hover:bg-slate-50"
+                  : "border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700"
               } ${authToken ? "ring-1 ring-emerald-500/40" : ""}`}
               title="API bearer token"
               aria-label="Auth token"
@@ -659,7 +968,7 @@ export default function App() {
               className={`rounded-xl border p-2 text-sm ${
                 shellDark
                   ? "border-slate-700 text-slate-300 hover:bg-slate-800"
-                  : "border-slate-200 text-slate-600 hover:bg-slate-50"
+                  : "border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700"
               }`}
               title="Sign out"
               aria-label="Sign out"
@@ -669,16 +978,15 @@ export default function App() {
           </div>
         </div>
 
-        {/* Mobile nav */}
         {mobileNavOpen ? (
           <div
-            className={`border-t px-4 py-2 sm:hidden ${
+            className={`border-t px-4 py-2 md:hidden ${
               shellDark
                 ? "border-slate-800 bg-slate-900"
-                : "border-slate-200 bg-white"
+                : "border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
             }`}
           >
-            <div className="grid grid-cols-2 gap-1">
+            <div className="grid grid-cols-2 gap-1 sm:grid-cols-4">
               {TABS.map((tab) => (
                 <button
                   key={tab.id}
@@ -689,7 +997,7 @@ export default function App() {
                       ? "bg-blue-600 text-white"
                       : shellDark
                         ? "text-slate-300 hover:bg-slate-800"
-                        : "text-slate-700 hover:bg-slate-100"
+                        : "text-slate-700 hover:bg-slate-100 dark:text-slate-300"
                   }`}
                 >
                   {tab.icon}
@@ -700,14 +1008,13 @@ export default function App() {
           </div>
         ) : null}
 
-        {/* Auth panel */}
         {showAuthPanel ? (
           <div
             ref={authPanelRef}
             className={`border-t px-4 py-3 sm:px-6 ${
               shellDark
                 ? "border-slate-800 bg-slate-900"
-                : "border-slate-200 bg-slate-50"
+                : "border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-900"
             }`}
           >
             <div className="mx-auto flex max-w-7xl flex-col items-stretch gap-2 sm:flex-row sm:items-center">
@@ -722,7 +1029,7 @@ export default function App() {
                 className={`flex-1 rounded-lg border px-3 py-2 text-sm ${
                   shellDark
                     ? "border-slate-700 bg-slate-950 text-slate-100"
-                    : "border-slate-200 bg-white text-slate-900"
+                    : "border-slate-200 bg-white text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 }`}
                 autoComplete="off"
               />
@@ -739,7 +1046,7 @@ export default function App() {
                 className={`inline-flex items-center gap-1 rounded-lg border px-3 py-2 text-sm ${
                   shellDark
                     ? "border-slate-700 text-slate-300"
-                    : "border-slate-200 text-slate-600"
+                    : "border-slate-200 text-slate-600 dark:border-slate-700"
                 }`}
               >
                 <LogOut className="h-3.5 w-3.5" />
@@ -752,7 +1059,7 @@ export default function App() {
           </div>
         ) : null}
       </header>
-            {/* Toast stack */}
+
       {toasts.length > 0 ? (
         <div
           className="pointer-events-none fixed right-4 top-20 z-[60] flex w-[min(100%-2rem,24rem)] flex-col gap-2"
@@ -780,14 +1087,25 @@ export default function App() {
         </div>
       ) : null}
 
-      {/* API down banner */}
+      {!online ? (
+        <div className="mx-auto mt-4 w-full max-w-7xl px-4 sm:px-6">
+          <div className="flex items-center gap-2 rounded-xl border border-slate-300 bg-slate-100 p-3 text-sm text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+            <WifiOff className="h-4 w-4 shrink-0" />
+            You are offline. Some features will be unavailable until connectivity
+            returns.
+          </div>
+        </div>
+      ) : null}
+
       {!health.reachable && !healthLoading ? (
         <div className="mx-auto mt-4 w-full max-w-7xl px-4 sm:px-6">
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
-            <span className="inline-flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200">
+            <span className="inline-flex flex-wrap items-center gap-2">
               <WifiOff className="h-4 w-4 shrink-0" />
               Cannot reach API at{" "}
-              <code className="rounded bg-white/60 px-1 text-xs">{apiBase}</code>
+              <code className="rounded bg-white/60 px-1 text-xs dark:bg-black/30">
+                {apiBase}
+              </code>
               . Set <code className="text-xs">VITE_API_URL</code> and{" "}
               <code className="text-xs">CORS_ORIGINS</code>.
               {health.error ? (
@@ -797,7 +1115,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => void refreshHealth()}
-              className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2 py-1 text-xs font-semibold"
+              className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2 py-1 text-xs font-semibold dark:border-rose-800 dark:bg-rose-950"
             >
               <RefreshCw className="h-3.5 w-3.5" />
               Retry
@@ -806,12 +1124,11 @@ export default function App() {
         </div>
       ) : null}
 
-      {/* Collection not ready */}
       {health.reachable &&
       health.qdrant_ok &&
       health.collection_ready === false ? (
         <div className="mx-auto mt-4 w-full max-w-7xl px-4 sm:px-6">
-          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-100">
             <AlertTriangle className="h-4 w-4 shrink-0" />
             Vector collection is not ready. Upload documents or check Qdrant
             configuration.
@@ -819,77 +1136,21 @@ export default function App() {
         </div>
       ) : null}
 
-      {/* Body */}
       <div className="mx-auto grid w-full max-w-7xl flex-1 grid-cols-1 gap-8 px-4 py-8 sm:px-6 lg:grid-cols-4">
-        <main className="space-y-6 lg:col-span-3" role="tabpanel">
-          {activeTab === "chat" && (
-            <div className="space-y-6">
-              <div className="flex flex-col items-start justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm sm:flex-row sm:items-center">
-                <div>
-                  <h2 className="text-xl font-bold text-slate-900">
-                    Document Q&amp;A Assistant
-                  </h2>
-                  <p className="mt-0.5 text-sm text-slate-500">
-                    Query Qdrant via the RAG retrieval pipeline. Answers support
-                    markdown and source citations.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => selectTab("upload")}
-                  className="flex items-center gap-1.5 rounded-xl bg-slate-100 px-4 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-200"
-                >
-                  <FileText className="h-3.5 w-3.5" />
-                  <span>Ingest more docs</span>
-                </button>
-              </div>
-              <RAGChat />
-            </div>
-          )}
-
-          {activeTab === "upload" && (
-            <div className="space-y-6">
-              <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-                <h2 className="text-xl font-bold text-slate-900">
-                  Document ingestion
-                </h2>
-                <p className="mt-0.5 text-sm text-slate-500">
-                  Upload → security scan → chunk → embed → Qdrant. Bulk
-                  drag-and-drop supported.
-                </p>
-              </div>
-              <DocumentUpload onUploadSuccess={onUploadSuccess} />
-              <DocumentManager />
-            </div>
-          )}
-
-          {activeTab === "security" && (
-            <div className="space-y-4">
-              <SecurityDashboard />
-            </div>
-          )}
-
-          {activeTab === "admin" && (
-            <div className="space-y-4">
-              {!authToken && (
-                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-100">
-                  Admin APIs need a JWT. Open the key icon, paste a token from{" "}
-                  <code className="text-xs">POST /api/v1/auth/login</code>, then
-                  refresh.
-                </div>
-              )}
-              <AdminDashboard />
-            </div>
-          )}
+        <main className="min-w-0 space-y-6 lg:col-span-3" role="tabpanel">
+          <AppErrorBoundary onReset={() => selectTab("dashboard")}>
+            <PageTransition transitionKey={activeTab}>
+              {renderMain()}
+            </PageTransition>
+          </AppErrorBoundary>
         </main>
 
-        {/* Sidebar */}
         <aside className="space-y-6">
           <div className={`space-y-4 rounded-2xl border p-6 shadow-sm ${card}`}>
             <div className="flex items-center justify-between">
               <h3
                 className={`flex items-center gap-2 text-sm font-semibold ${
-                  shellDark ? "text-white" : "text-slate-900"
+                  shellDark ? "text-white" : "text-slate-900 dark:text-white"
                 }`}
               >
                 <Activity className="h-4 w-4 text-blue-600" />
@@ -941,7 +1202,7 @@ export default function App() {
                   },
                   {
                     label: "Collection",
-                    icon: null,
+                    icon: null as React.ReactNode,
                     state: collectionState,
                     value: !health.reachable
                       ? "Unknown"
@@ -956,7 +1217,7 @@ export default function App() {
                   className={`flex items-center justify-between rounded-xl border p-2.5 ${
                     shellDark
                       ? "border-slate-800 bg-slate-950/60"
-                      : "border-slate-100 bg-slate-50"
+                      : "border-slate-100 bg-slate-50 dark:border-slate-800 dark:bg-slate-950/60"
                   }`}
                 >
                   <span
@@ -978,41 +1239,27 @@ export default function App() {
                 className={`flex items-center justify-between rounded-xl border p-2.5 ${
                   shellDark
                     ? "border-slate-800 bg-slate-950/60"
-                    : "border-slate-100 bg-slate-50"
+                    : "border-slate-100 bg-slate-50 dark:border-slate-800 dark:bg-slate-950/60"
                 }`}
               >
-                <span
-                  className={
-                    shellDark
-                      ? "font-medium text-slate-400"
-                      : "font-medium text-slate-600"
-                  }
-                >
-                  Uptime
-                </span>
+                <span className="font-medium text-slate-500">Uptime</span>
                 <span className="font-semibold">
                   {formatUptime(health.uptime_seconds)}
                 </span>
               </div>
 
-              {health.total_requests != null ? (
+              {health.cpu_percent != null ? (
                 <div
                   className={`flex items-center justify-between rounded-xl border p-2.5 ${
                     shellDark
                       ? "border-slate-800 bg-slate-950/60"
-                      : "border-slate-100 bg-slate-50"
+                      : "border-slate-100 bg-slate-50 dark:border-slate-800 dark:bg-slate-950/60"
                   }`}
                 >
-                  <span
-                    className={
-                      shellDark
-                        ? "font-medium text-slate-400"
-                        : "font-medium text-slate-600"
-                    }
-                  >
-                    Requests
+                  <span className="font-medium text-slate-500">CPU</span>
+                  <span className="font-semibold">
+                    {Math.round(health.cpu_percent)}%
                   </span>
-                  <span className="font-semibold">{health.total_requests}</span>
                 </div>
               ) : null}
 
@@ -1021,18 +1268,10 @@ export default function App() {
                   className={`flex items-center justify-between rounded-xl border p-2.5 ${
                     shellDark
                       ? "border-slate-800 bg-slate-950/60"
-                      : "border-slate-100 bg-slate-50"
+                      : "border-slate-100 bg-slate-50 dark:border-slate-800 dark:bg-slate-950/60"
                   }`}
                 >
-                  <span
-                    className={
-                      shellDark
-                        ? "font-medium text-slate-400"
-                        : "font-medium text-slate-600"
-                    }
-                  >
-                    Memory
-                  </span>
+                  <span className="font-medium text-slate-500">Memory</span>
                   <span className="font-semibold">
                     {Math.round(health.memory_usage_mb)} MB
                   </span>
@@ -1043,14 +1282,10 @@ export default function App() {
                 className={`flex items-center justify-between rounded-xl border p-2.5 ${
                   shellDark
                     ? "border-slate-800 bg-slate-950/60"
-                    : "border-slate-100 bg-slate-50"
+                    : "border-slate-100 bg-slate-50 dark:border-slate-800 dark:bg-slate-950/60"
                 }`}
               >
-                <span
-                  className={`inline-flex items-center gap-1.5 font-medium ${
-                    shellDark ? "text-slate-400" : "text-slate-600"
-                  }`}
-                >
+                <span className="inline-flex items-center gap-1.5 font-medium text-slate-500">
                   <Clock className="h-3.5 w-3.5" />
                   Checked
                 </span>
@@ -1060,13 +1295,10 @@ export default function App() {
               </div>
             </div>
 
-            <p
-              className={`break-all text-[10px] ${
-                shellDark ? "text-slate-500" : "text-slate-400"
-              }`}
-            >
+            <p className={`break-all text-[10px] ${muted}`}>
               API: <code>{apiBase}</code>
               {authToken ? " · token set" : " · no token"}
+              {!pageVisible ? " · paused" : ""}
             </p>
           </div>
 
@@ -1079,11 +1311,11 @@ export default function App() {
             </div>
             <ul className="space-y-2 text-xs text-slate-300">
               {[
-                "FastAPI on Render",
+                "FastAPI API gateway",
                 "Qdrant vector store",
-                "RAG + file security scan",
-                "Auth / RBAC · Admin ops",
-                "React + Tailwind (Vercel)",
+                "RAG + security scan",
+                "Auth / RBAC · Audit trail",
+                "React + Tailwind",
               ].map((item) => (
                 <li key={item} className="flex items-center gap-2">
                   <span className="h-1.5 w-1.5 rounded-full bg-blue-400" />
@@ -1092,7 +1324,7 @@ export default function App() {
               ))}
             </ul>
             <p className="text-[10px] text-slate-500">
-              Shortcuts: Alt+1–4 switch tabs · Esc close panels
+              Shortcuts: Alt+1–{TABS.length} tabs · Esc close panels
             </p>
           </div>
         </aside>
@@ -1102,11 +1334,10 @@ export default function App() {
         className={`border-t py-4 text-center text-xs ${
           shellDark
             ? "border-slate-800 bg-slate-900 text-slate-500"
-            : "border-slate-200 bg-white text-slate-400"
+            : "border-slate-200 bg-white text-slate-400 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-500"
         }`}
       >
-        Doc Intelligence &amp; Security Suite · FastAPI · Qdrant · Vercel · v
-        {APP_VERSION}
+        {APP_NAME} · FastAPI · Qdrant · v{APP_VERSION}
       </footer>
     </div>
   );
