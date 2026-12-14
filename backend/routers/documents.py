@@ -5,6 +5,7 @@ Routes:
   GET    /api/v1/documents
   POST   /api/v1/documents/upload
   GET    /api/v1/documents/{document_id}
+  GET    /api/v1/documents/{document_id}/chunks
   DELETE /api/v1/documents/{document_id}
 
 Compatible with frontend DocumentManager + DocumentUpload + apiClient.
@@ -12,11 +13,12 @@ Compatible with frontend DocumentManager + DocumentUpload + apiClient.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from typing import Any
 
-from fastapi import APIRouter, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -61,6 +63,10 @@ class DocumentSummary(BaseModel):
     security_scan_passed: bool | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     uploaded_at: float | str | None = None
+    content_type: str | None = None
+    size_bytes: int | None = None
+    title: str | None = None
+    tags: list[str] = Field(default_factory=list)
 
 
 class DocumentListResponse(BaseModel):
@@ -69,6 +75,22 @@ class DocumentListResponse(BaseModel):
     offset: int = 0
     limit: int = 50
     collection: str = COLLECTION
+
+
+class DocumentChunkOut(BaseModel):
+    id: str
+    index: int | None = None
+    content: str | None = None
+    text: str | None = None
+    page: int | None = None
+    token_count: int | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class DocumentChunksResponse(BaseModel):
+    chunks: list[DocumentChunkOut]
+    total: int
+    document_id: str
 
 
 class UploadResponse(BaseModel):
@@ -82,6 +104,7 @@ class UploadResponse(BaseModel):
     char_count: int = 0
     processing_time_ms: float = 0.0
     collection: str | None = None
+    document: dict[str, Any] | None = None
 
 
 class DeleteResponse(BaseModel):
@@ -126,6 +149,30 @@ def _snippet(payload: dict[str, Any], max_len: int = 180) -> str:
     if len(text) > max_len:
         return text[: max_len - 1] + "…"
     return text
+
+
+def _chunk_text(payload: dict[str, Any]) -> str:
+    return str(
+        payload.get("text")
+        or payload.get("content")
+        or payload.get("chunk_text")
+        or ""
+    )
+
+
+def _chunk_index(payload: dict[str, Any], fallback: int = 0) -> int:
+    for key in ("chunk_index", "index", "chunk_n", "n"):
+        val = payload.get(key)
+        if isinstance(val, int):
+            return val
+        if isinstance(val, str) and val.isdigit():
+            return int(val)
+    chunk_id = payload.get("chunk_id")
+    if isinstance(chunk_id, str) and ":" in chunk_id:
+        tail = chunk_id.rsplit(":", 1)[-1]
+        if tail.isdigit():
+            return int(tail)
+    return fallback
 
 
 async def _get_client():
@@ -201,6 +248,11 @@ def _group_documents(points: list[Any]) -> list[DocumentSummary]:
             sec = payload.get("security_scan_passed")
             if sec is not None:
                 sec = bool(sec)
+            tags = payload.get("tags") or []
+            if isinstance(tags, str):
+                tags = [t.strip() for t in tags.split(",") if t.strip()]
+            elif not isinstance(tags, list):
+                tags = []
             groups[doc_id] = {
                 "id": doc_id,
                 "document_id": doc_id,
@@ -210,6 +262,11 @@ def _group_documents(points: list[Any]) -> list[DocumentSummary]:
                 "chunks": 1,
                 "security_scan_passed": sec,
                 "uploaded_at": uploaded,
+                "content_type": payload.get("content_type")
+                or payload.get("mime_type"),
+                "size_bytes": payload.get("size_bytes") or payload.get("size"),
+                "title": payload.get("title"),
+                "tags": [str(t) for t in tags],
                 "metadata": {
                     k: v
                     for k, v in payload.items()
@@ -246,6 +303,7 @@ def _group_documents(points: list[Any]) -> list[DocumentSummary]:
     docs: list[DocumentSummary] = []
     for g in groups.values():
         n = int(g.get("chunks") or 0)
+        size = g.get("size_bytes")
         docs.append(
             DocumentSummary(
                 id=str(g["id"]),
@@ -258,6 +316,10 @@ def _group_documents(points: list[Any]) -> list[DocumentSummary]:
                 security_scan_passed=g.get("security_scan_passed"),
                 metadata=dict(g.get("metadata") or {}),
                 uploaded_at=g.get("uploaded_at"),
+                content_type=g.get("content_type"),
+                size_bytes=size if isinstance(size, int) else None,
+                title=g.get("title"),
+                tags=list(g.get("tags") or []),
             )
         )
 
@@ -272,6 +334,35 @@ def _group_documents(points: list[Any]) -> list[DocumentSummary]:
 
     docs.sort(key=sort_key, reverse=True)
     return docs
+
+
+def _parse_tags(tags: str | None) -> list[str]:
+    if not tags or not tags.strip():
+        return []
+    raw = tags.strip()
+    if raw.startswith("["):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return [str(t).strip() for t in parsed if str(t).strip()]
+        except json.JSONDecodeError:
+            pass
+    return [t.strip() for t in raw.split(",") if t.strip()]
+
+
+def _parse_metadata(metadata: str | None) -> dict[str, Any]:
+    if not metadata or not metadata.strip():
+        return {}
+    try:
+        parsed = json.loads(metadata)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError as exc:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid metadata JSON: {exc}",
+        ) from exc
+    return {}
 
 
 # ---------------------------------------------------------------------------
@@ -335,10 +426,18 @@ async def list_documents(
     status_code=status.HTTP_201_CREATED,
     summary="Upload and ingest a document into Qdrant",
 )
-async def upload_document(file: UploadFile = File(...)) -> JSONResponse:
+async def upload_document(
+    file: UploadFile = File(...),
+    title: str | None = Form(None),
+    tags: str | None = Form(None),
+    metadata: str | None = Form(None),
+    uploaded_by: str | None = Form(None),
+) -> JSONResponse:
     """
     Multipart upload → security scan → extract → chunk → embed → upsert.
     Status: indexed (201), quarantined (200), failed (422).
+
+    Optional form fields (frontend UploadsService): title, tags, metadata, uploaded_by.
     """
     filename = file.filename or "upload.bin"
     ext = os.path.splitext(filename)[1].lower()
@@ -360,10 +459,27 @@ async def upload_document(file: UploadFile = File(...)) -> JSONResponse:
             detail=f"File exceeds {MAX_BYTES} bytes.",
         )
 
+    tag_list = _parse_tags(tags)
+    meta = _parse_metadata(metadata)
+    if title:
+        meta.setdefault("title", title)
+    if uploaded_by:
+        meta.setdefault("uploaded_by", uploaded_by)
+    if tag_list:
+        meta.setdefault("tags", tag_list)
+
     try:
         from backend.services.ingest_service import ingest_bytes
 
-        result = await ingest_bytes(filename, raw)
+        try:
+            result = await ingest_bytes(
+                filename,
+                raw,
+                metadata=meta or None,
+                content_type=file.content_type,
+            )
+        except TypeError:
+            result = await ingest_bytes(filename, raw)
     except Exception as exc:
         logger.exception("upload failed")
         raise HTTPException(
@@ -375,7 +491,7 @@ async def upload_document(file: UploadFile = File(...)) -> JSONResponse:
         document_id=result.document_id,
         filename=result.filename,
         status=result.status,
-        security_scan_passed=result.security_scan_passed,
+        security_scan_passed=bool(result.security_scan_passed),
         message=result.message,
         chunks_upserted=getattr(result, "chunks_upserted", 0) or 0,
         warnings=list(getattr(result, "warnings", None) or []),
@@ -384,6 +500,16 @@ async def upload_document(file: UploadFile = File(...)) -> JSONResponse:
             getattr(result, "processing_time_ms", 0.0) or 0.0
         ),
         collection=getattr(result, "collection", None) or COLLECTION,
+        document={
+            "id": result.document_id,
+            "document_id": result.document_id,
+            "filename": result.filename,
+            "status": result.status,
+            "security_scan_passed": bool(result.security_scan_passed),
+            "chunks_upserted": getattr(result, "chunks_upserted", 0) or 0,
+            "title": title,
+            "tags": tag_list,
+        },
     )
 
     if result.status == "failed":
@@ -402,6 +528,72 @@ async def upload_document(file: UploadFile = File(...)) -> JSONResponse:
         else status.HTTP_201_CREATED
     )
     return JSONResponse(status_code=http_status, content=body.model_dump())
+
+
+@router.get(
+    "/{document_id}/chunks",
+    response_model=DocumentChunksResponse,
+    summary="List vector chunks for a document_id",
+)
+async def get_document_chunks(
+    document_id: str,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+) -> DocumentChunksResponse:
+    document_id = (document_id or "").strip()
+    if not document_id or len(document_id) > 80:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, detail="Invalid document_id."
+        )
+
+    points = await _scroll_all_points(document_id=document_id)
+    if not points:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND,
+            detail=f"Document '{document_id}' not found in vector store",
+        )
+
+    chunks: list[DocumentChunkOut] = []
+    for i, p in enumerate(points):
+        payload = getattr(p, "payload", None) or {}
+        if not isinstance(payload, dict):
+            payload = {}
+        text = _chunk_text(payload)
+        idx = _chunk_index(payload, i)
+        page = payload.get("page") or payload.get("page_number")
+        if page is not None and not isinstance(page, int):
+            try:
+                page = int(page)
+            except (TypeError, ValueError):
+                page = None
+        tokens = payload.get("token_count") or payload.get("tokens")
+        if tokens is not None and not isinstance(tokens, int):
+            try:
+                tokens = int(tokens)
+            except (TypeError, ValueError):
+                tokens = None
+        chunks.append(
+            DocumentChunkOut(
+                id=str(getattr(p, "id", f"{document_id}-{idx}")),
+                index=idx,
+                content=text or None,
+                text=text or None,
+                page=page,
+                token_count=tokens,
+                metadata={
+                    k: v
+                    for k, v in payload.items()
+                    if k not in {"text", "content", "chunk_text", "vector"}
+                },
+            )
+        )
+
+    chunks.sort(key=lambda c: c.index if c.index is not None else 0)
+    total = len(chunks)
+    page_chunks = chunks[offset : offset + limit]
+    return DocumentChunksResponse(
+        chunks=page_chunks, total=total, document_id=document_id
+    )
 
 
 @router.get(

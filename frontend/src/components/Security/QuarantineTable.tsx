@@ -1,4 +1,19 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+/**
+ * Quarantine manager table.
+ * Path: frontend/src/components/Security/QuarantineTable.tsx
+ *
+ * - Search, sort, dark/light toggle, detail modal
+ * - Release / Delete call parent handlers (ConfirmDialog + audit live on SecurityPage)
+ * - Accepts `items` (API) or `files` (legacy demo data)
+ */
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   Eye,
   Trash2,
@@ -14,49 +29,224 @@ import {
   AlertTriangle,
   Moon,
   Sun,
+  Unlock,
 } from "lucide-react";
 
 import { quarantinedFiles } from "./data";
 import type { QuarantinedFile } from "./types";
 
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
 type SortKey = "date" | "fileName" | "size";
 type Theme = "dark" | "light";
 
-interface QuarantineTableProps {
+/** Shape expected by SecurityPage handlers. */
+export type QuarantineActionItem = {
+  id: string;
+  filename?: string;
+  document_id?: string;
+};
+
+/** Flexible row: demo data + API payloads. */
+export type QuarantineRow = {
+  id: string;
+  fileName: string;
+  reason: string;
+  date: string;
+  size: string;
+  document_id?: string;
+  status?: string;
+  raw?: unknown;
+};
+
+export interface QuarantineTableProps {
+  /** Preferred: live quarantine list from useSecurity / API. */
+  items?: unknown[];
+  /** Legacy demo prop. */
   files?: QuarantinedFile[];
-  onView?: (file: QuarantinedFile) => void;
-  onDownload?: (file: QuarantinedFile) => void;
-  onDelete?: (file: QuarantinedFile) => void;
+  onView?: (file: QuarantineRow) => void;
+  onDownload?: (file: QuarantineRow) => void;
+  /** Parent owns confirm + API + audit. */
+  onRelease?: (item: QuarantineActionItem) => void;
+  onDelete?: (item: QuarantineActionItem) => void;
+  /** Optional refresh after external changes. */
+  onUpdate?: () => void;
   isLoading?: boolean;
+  /** Disables action buttons while parent is processing. */
+  busy?: boolean;
+  className?: string;
 }
 
-const QuarantineTable = ({
+export interface DetailRowProps {
+  icon: ReactNode;
+  label: string;
+  value: string;
+  valueClassName?: string;
+  isDark?: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Normalize mixed payloads
+// ---------------------------------------------------------------------------
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return null;
+}
+
+function asString(value: unknown, fallback = ""): string {
+  if (value == null) return fallback;
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  return fallback;
+}
+
+function formatBytes(n: number): string {
+  if (!Number.isFinite(n) || n < 0) return "—";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function normalizeRow(raw: unknown): QuarantineRow | null {
+  const o = asRecord(raw);
+  if (!o) return null;
+
+  const id = asString(o.id ?? o.quarantine_id ?? o.uuid);
+  if (!id) return null;
+
+  const fileName = asString(
+    o.fileName ?? o.filename ?? o.file_name ?? o.name ?? o.title,
+    "Unknown file"
+  );
+
+  const reason = asString(
+    o.reason ?? o.threat ?? o.detection ?? o.message ?? o.detail,
+    "Held for security review"
+  );
+
+  const date = asString(
+    o.date ?? o.quarantined_at ?? o.created_at ?? o.ts ?? o.timestamp,
+    "—"
+  );
+
+  let size = asString(o.size ?? o.file_size ?? o.byte_size);
+  if (!size && typeof o.bytes === "number") size = formatBytes(o.bytes);
+  if (!size && typeof o.size_bytes === "number") size = formatBytes(o.size_bytes);
+  if (!size) size = "—";
+
+  const document_id =
+    asString(o.document_id ?? o.documentId ?? o.doc_id) || undefined;
+
+  return {
+    id,
+    fileName,
+    reason,
+    date,
+    size,
+    document_id,
+    status: asString(o.status) || undefined,
+    raw,
+  };
+}
+
+function toActionItem(row: QuarantineRow): QuarantineActionItem {
+  return {
+    id: row.id,
+    filename: row.fileName,
+    document_id: row.document_id,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Detail row (exported for reuse)
+// ---------------------------------------------------------------------------
+
+export function DetailRow({
+  icon,
+  label,
+  value,
+  valueClassName = "",
+  isDark = true,
+}: DetailRowProps) {
+  return (
+    <div className="flex items-start gap-3">
+      <div
+        className={`mt-0.5 ${isDark ? "text-slate-500" : "text-slate-400"}`}
+        aria-hidden="true"
+      >
+        {icon}
+      </div>
+      <div className="min-w-0 flex-1">
+        <dt
+          className={`text-xs font-medium uppercase tracking-wide ${
+            isDark ? "text-slate-500" : "text-slate-400"
+          }`}
+        >
+          {label}
+        </dt>
+        <dd
+          className={`mt-0.5 text-sm font-medium ${
+            valueClassName || (isDark ? "text-slate-200" : "text-slate-800")
+          }`}
+        >
+          {value}
+        </dd>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Component
+// ---------------------------------------------------------------------------
+
+const QuarantineTable: React.FC<QuarantineTableProps> = ({
+  items,
   files = quarantinedFiles,
   onView,
   onDownload,
+  onRelease,
   onDelete,
+  onUpdate,
   isLoading = false,
-}: QuarantineTableProps) => {
+  busy = false,
+  className = "",
+}) => {
   const [search, setSearch] = useState("");
   const [sortKey, setSortKey] = useState<SortKey>("date");
-  const [selectedFile, setSelectedFile] = useState<QuarantinedFile | null>(
-    null
-  );
+  const [selectedFile, setSelectedFile] = useState<QuarantineRow | null>(null);
   const [theme, setTheme] = useState<Theme>("dark");
 
   const dialogRef = useRef<HTMLDialogElement>(null);
   const isDark = theme === "dark";
+  const actionsDisabled = busy || isLoading;
+
+  // Prefer live `items` whenever that prop is passed (including empty array).
+  // Otherwise fall back to legacy demo `files`.
+  const sourceList = useMemo(() => {
+    const raw = items !== undefined ? items : (files ?? []);
+    return raw
+      .map((row) => normalizeRow(row))
+      .filter((r): r is QuarantineRow => r != null);
+  }, [items, files]);
 
   const filteredFiles = useMemo(() => {
     const query = search.trim().toLowerCase();
-    let result = files;
+    let result = sourceList;
 
     if (query) {
       result = result.filter(
         (file) =>
           file.fileName.toLowerCase().includes(query) ||
           file.reason.toLowerCase().includes(query) ||
-          file.id.toLowerCase().includes(query)
+          file.id.toLowerCase().includes(query) ||
+          (file.document_id?.toLowerCase().includes(query) ?? false)
       );
     }
 
@@ -69,10 +259,10 @@ const QuarantineTable = ({
       }
       return b.date.localeCompare(a.date);
     });
-  }, [files, search, sortKey]);
+  }, [sourceList, search, sortKey]);
 
   const openModal = useCallback(
-    (file: QuarantinedFile) => {
+    (file: QuarantineRow) => {
       setSelectedFile(file);
       onView?.(file);
     },
@@ -87,7 +277,6 @@ const QuarantineTable = ({
     setTheme((prev) => (prev === "dark" ? "light" : "dark"));
   }, []);
 
-  // Keep native <dialog> in sync with selectedFile
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
@@ -99,7 +288,6 @@ const QuarantineTable = ({
     }
   }, [selectedFile]);
 
-  // Reset state when dialog is closed via Escape or backdrop
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
@@ -110,30 +298,30 @@ const QuarantineTable = ({
   }, []);
 
   const handleDownload = useCallback(
-    (file: QuarantinedFile) => {
+    (file: QuarantineRow) => {
       onDownload?.(file);
     },
     [onDownload]
   );
 
+  const handleRelease = useCallback(
+    (file: QuarantineRow) => {
+      onRelease?.(toActionItem(file));
+      if (selectedFile?.id === file.id) closeModal();
+    },
+    [onRelease, selectedFile, closeModal]
+  );
+
   const handleDelete = useCallback(
-    (file: QuarantinedFile) => {
-      const confirmed = window.confirm(
-        `Permanently delete quarantined file "${file.fileName}"?\n\nThis action cannot be undone.`
-      );
-
-      if (!confirmed) return;
-
-      onDelete?.(file);
-
-      if (selectedFile?.id === file.id) {
-        closeModal();
-      }
+    (file: QuarantineRow) => {
+      // Parent (SecurityPage) owns ConfirmDialog + audit — do not window.confirm here.
+      onDelete?.(toActionItem(file));
+      if (selectedFile?.id === file.id) closeModal();
     },
     [onDelete, selectedFile, closeModal]
   );
 
-  // Theme-aware class helpers
+  // Theme-aware classes
   const cardClass = isDark
     ? "analytics-card bg-slate-900 border-slate-700"
     : "analytics-card bg-white border-slate-200 shadow-sm";
@@ -156,11 +344,11 @@ const QuarantineTable = ({
   return (
     <>
       <section
-        className={cardClass}
+        className={`${cardClass} ${className}`}
         aria-labelledby="quarantine-heading"
         data-theme={theme}
       >
-        {/* ── Header ─────────────────────────────────────────────────── */}
+        {/* Header */}
         <div className="mb-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex items-center gap-3">
             <div
@@ -186,7 +374,6 @@ const QuarantineTable = ({
           </div>
 
           <div className="flex items-center gap-3 self-start sm:self-auto">
-            {/* Dark mode toggle */}
             <button
               type="button"
               onClick={toggleTheme}
@@ -196,7 +383,9 @@ const QuarantineTable = ({
                   : "border-slate-300 bg-slate-100 text-slate-700 hover:bg-slate-200"
               }`}
               title={isDark ? "Switch to light mode" : "Switch to dark mode"}
-              aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
+              aria-label={
+                isDark ? "Switch to light mode" : "Switch to dark mode"
+              }
             >
               {isDark ? (
                 <Sun size={16} aria-hidden="true" />
@@ -210,14 +399,30 @@ const QuarantineTable = ({
 
             <span
               className="badge-warning inline-flex items-center gap-1.5"
-              aria-label={`${files.length} files in quarantine`}
+              aria-label={`${sourceList.length} files in quarantine`}
             >
-              {files.length} {files.length === 1 ? "File" : "Files"}
+              {sourceList.length}{" "}
+              {sourceList.length === 1 ? "File" : "Files"}
             </span>
+
+            {onUpdate ? (
+              <button
+                type="button"
+                onClick={() => onUpdate()}
+                disabled={actionsDisabled}
+                className={`rounded-lg border px-3 py-2 text-sm font-medium transition disabled:opacity-50 ${
+                  isDark
+                    ? "border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700"
+                    : "border-slate-300 bg-slate-100 text-slate-700 hover:bg-slate-200"
+                }`}
+              >
+                Refresh
+              </button>
+            ) : null}
           </div>
         </div>
 
-        {/* ── Toolbar ────────────────────────────────────────────────── */}
+        {/* Toolbar */}
         <div className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-center">
           <div className="relative flex-1">
             <Search
@@ -250,7 +455,7 @@ const QuarantineTable = ({
           </div>
         </div>
 
-        {/* ── Content ────────────────────────────────────────────────── */}
+        {/* Content */}
         {isLoading ? (
           <div
             className={`flex items-center justify-center py-12 ${textSecondary}`}
@@ -287,9 +492,7 @@ const QuarantineTable = ({
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <h4
-                      className={`truncate font-semibold ${textPrimary} transition-colors group-hover:${
-                        isDark ? "text-white" : "text-slate-900"
-                      }`}
+                      className={`truncate font-semibold ${textPrimary} transition-colors`}
                     >
                       {file.fileName}
                     </h4>
@@ -319,36 +522,57 @@ const QuarantineTable = ({
                   </p>
                 </div>
 
-                <div className="flex shrink-0 gap-2 opacity-80 transition-opacity group-hover:opacity-100">
+                <div className="flex shrink-0 flex-wrap gap-2 opacity-90 transition-opacity group-hover:opacity-100">
                   <button
                     type="button"
                     onClick={() => openModal(file)}
                     className="btn-secondary"
                     title="View details"
                     aria-label={`View details for ${file.fileName}`}
+                    disabled={actionsDisabled}
                   >
                     <Eye size={18} aria-hidden="true" />
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => handleDownload(file)}
-                    className="btn-secondary"
-                    title="Download for analysis"
-                    aria-label={`Download ${file.fileName}`}
-                  >
-                    <Download size={18} aria-hidden="true" />
-                  </button>
+                  {onDownload ? (
+                    <button
+                      type="button"
+                      onClick={() => handleDownload(file)}
+                      className="btn-secondary"
+                      title="Download for analysis"
+                      aria-label={`Download ${file.fileName}`}
+                      disabled={actionsDisabled}
+                    >
+                      <Download size={18} aria-hidden="true" />
+                    </button>
+                  ) : null}
 
-                  <button
-                    type="button"
-                    onClick={() => handleDelete(file)}
-                    className="btn-danger"
-                    title="Permanently delete"
-                    aria-label={`Delete ${file.fileName}`}
-                  >
-                    <Trash2 size={18} aria-hidden="true" />
-                  </button>
+                  {onRelease ? (
+                    <button
+                      type="button"
+                      onClick={() => handleRelease(file)}
+                      className="btn-secondary inline-flex items-center gap-1.5"
+                      title="Release from quarantine"
+                      aria-label={`Release ${file.fileName}`}
+                      disabled={actionsDisabled}
+                    >
+                      <Unlock size={18} aria-hidden="true" />
+                      <span className="hidden text-xs sm:inline">Release</span>
+                    </button>
+                  ) : null}
+
+                  {onDelete ? (
+                    <button
+                      type="button"
+                      onClick={() => handleDelete(file)}
+                      className="btn-danger"
+                      title="Permanently delete"
+                      aria-label={`Delete ${file.fileName}`}
+                      disabled={actionsDisabled}
+                    >
+                      <Trash2 size={18} aria-hidden="true" />
+                    </button>
+                  ) : null}
                 </div>
               </li>
             ))}
@@ -356,15 +580,14 @@ const QuarantineTable = ({
         )}
       </section>
 
-      {/* ── File Details Modal ───────────────────────────────────────── */}
+      {/* Detail modal */}
       <dialog
         ref={dialogRef}
         className={modalClass}
         aria-labelledby="quarantine-modal-title"
       >
-        {selectedFile && (
+        {selectedFile ? (
           <div className="flex flex-col">
-            {/* Modal header */}
             <div
               className={`flex items-start justify-between gap-4 border-b px-6 py-4 ${
                 isDark ? "border-slate-700" : "border-slate-200"
@@ -407,7 +630,6 @@ const QuarantineTable = ({
               </button>
             </div>
 
-            {/* Modal body */}
             <div className="space-y-4 px-6 py-5">
               <DetailRow
                 icon={<Hash size={16} />}
@@ -415,6 +637,14 @@ const QuarantineTable = ({
                 value={selectedFile.id}
                 isDark={isDark}
               />
+              {selectedFile.document_id ? (
+                <DetailRow
+                  icon={<Hash size={16} />}
+                  label="Document ID"
+                  value={selectedFile.document_id}
+                  isDark={isDark}
+                />
+              ) : null}
               <DetailRow
                 icon={<AlertTriangle size={16} />}
                 label="Reason"
@@ -455,7 +685,6 @@ const QuarantineTable = ({
               </div>
             </div>
 
-            {/* Modal footer */}
             <div
               className={`flex flex-col-reverse gap-2 border-t px-6 py-4 sm:flex-row sm:justify-end ${
                 isDark ? "border-slate-700" : "border-slate-200"
@@ -465,78 +694,52 @@ const QuarantineTable = ({
                 type="button"
                 onClick={closeModal}
                 className="btn-secondary"
+                disabled={actionsDisabled}
               >
                 Close
               </button>
 
-              <button
-                type="button"
-                onClick={() => handleDownload(selectedFile)}
-                className="btn-secondary inline-flex items-center justify-center gap-2"
-              >
-                <Download size={16} aria-hidden="true" />
-                Download
-              </button>
+              {onDownload ? (
+                <button
+                  type="button"
+                  onClick={() => handleDownload(selectedFile)}
+                  className="btn-secondary inline-flex items-center justify-center gap-2"
+                  disabled={actionsDisabled}
+                >
+                  <Download size={16} aria-hidden="true" />
+                  Download
+                </button>
+              ) : null}
 
-              <button
-                type="button"
-                onClick={() => handleDelete(selectedFile)}
-                className="btn-danger inline-flex items-center justify-center gap-2"
-              >
-                <Trash2 size={16} aria-hidden="true" />
-                Delete
-              </button>
+              {onRelease ? (
+                <button
+                  type="button"
+                  onClick={() => handleRelease(selectedFile)}
+                  className="btn-secondary inline-flex items-center justify-center gap-2"
+                  disabled={actionsDisabled}
+                >
+                  <Unlock size={16} aria-hidden="true" />
+                  Release
+                </button>
+              ) : null}
+
+              {onDelete ? (
+                <button
+                  type="button"
+                  onClick={() => handleDelete(selectedFile)}
+                  className="btn-danger inline-flex items-center justify-center gap-2"
+                  disabled={actionsDisabled}
+                >
+                  <Trash2 size={16} aria-hidden="true" />
+                  Delete
+                </button>
+              ) : null}
             </div>
           </div>
-        )}
+        ) : null}
       </dialog>
     </>
   );
 };
-
-/* ── Detail row helper ──────────────────────────────────────────────────── */
-
-interface DetailRowProps {
-  icon: React.ReactNode;
-  label: string;
-  value: string;
-  valueClassName?: string;
-  isDark?: boolean;
-}
-
-function DetailRow({
-  icon,
-  label,
-  value,
-  valueClassName = "",
-  isDark = true,
-}: DetailRowProps) {
-  return (
-    <div className="flex items-start gap-3">
-      <div
-        className={`mt-0.5 ${isDark ? "text-slate-500" : "text-slate-400"}`}
-        aria-hidden="true"
-      >
-        {icon}
-      </div>
-      <div className="min-w-0 flex-1">
-        <dt
-          className={`text-xs font-medium uppercase tracking-wide ${
-            isDark ? "text-slate-500" : "text-slate-400"
-          }`}
-        >
-          {label}
-        </dt>
-        <dd
-          className={`mt-0.5 text-sm font-medium ${
-            valueClassName || (isDark ? "text-slate-200" : "text-slate-800")
-          }`}
-        >
-          {value}
-        </dd>
-      </div>
-    </div>
-  );
-}
 
 export default QuarantineTable;
